@@ -18,8 +18,8 @@ spec:
     spec:
       serviceAccountName: dsh
       securityContext:
-        runAsNonRoot: true
-        fsGroup: 1000
+        runAsUser: 0
+        runAsGroup: 0
         seccompProfile:
           type: RuntimeDefault
       containers:
@@ -73,8 +73,6 @@ spec:
               memory: 4Gi
           securityContext:
             allowPrivilegeEscalation: false
-            capabilities:
-              drop: ["ALL"]
           volumeMounts:
             - name: data
               mountPath: /data

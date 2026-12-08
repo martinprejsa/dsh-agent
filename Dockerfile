@@ -33,6 +33,6 @@ RUN mkdir -p /workspace /data \
 COPY entrypoint.sh /usr/local/bin/dsh-entrypoint
 RUN chmod +x /usr/local/bin/dsh-entrypoint
 
-USER node
+USER root
 WORKDIR /workspace
 ENTRYPOINT ["/usr/local/bin/dsh-entrypoint"]

@@ -262,7 +262,7 @@ WORKDIR /workspace
 COPY entrypoint.sh /usr/local/bin/dsh-entrypoint
 RUN chmod +x /usr/local/bin/dsh-entrypoint
 
-USER node
+USER root
 ENTRYPOINT ["/usr/local/bin/dsh-entrypoint"]
 CMD ["dsh", "web"]
 ```
@@ -275,8 +275,9 @@ CMD ["dsh", "web"]
    `HOST="$(hostname -i)"`.
 3. `exec dsh web --host "$HOST" --port 3080 --public-url "${PUBLIC_URL}" --trusted-host "${TRUSTED_HOST}"`.
 
-Run as **non-root** (`USER node`, uid 1000) — required by `runAsNonRoot` and friendlier to the
-bubblewrap sandbox. Mount the PVC with matching fsGroup so `node` can write.
+Runs as **root** (`USER root`, uid 0) so the harness can write volumes and drive the bubblewrap
+sandbox without ownership friction. This forgoes the `restricted` Pod Security Standard; use a
+`baseline` namespace policy instead.
 
 ### Image size / rebuild strategy
 
@@ -390,8 +391,8 @@ spec:
     spec:
       serviceAccountName: dsh          # needed only for the kube tool (option A)
       securityContext:
-        fsGroup: 1000                 # PVC owned by uid 1000 (node)
-        runAsNonRoot: true
+        runAsUser: 0
+        runAsGroup: 0
       containers:
         - name: app
           image: registry.example.com/dsh-harness:0.2.2
@@ -613,8 +614,8 @@ An LLM with shell access inside a cluster is a serious privilege surface. Baseli
    workspace; escalate to `danger-full-access` only via the approval flow.
 5. **Resource limits** on the Deployment and on any spawned pods (the kube tool must cap requests).
 6. **Secrets** out of the image/config; use a secret manager; never bake API keys.
-7. **Pod Security Standard** `restricted` for the app Pod (runAsNonRoot, seccomp/AppArmor default,
-   no host mounts). DinD, if used, gets an isolated exception.
+7. **Pod Security Standard** `baseline` for the app Pod (runs as root, seccomp/AppArmor default,
+   no host mounts). A `restricted` policy would reject it.
 8. **Auth for the Web UI** — DSH's launch-token + session-cookie model is single-user-ish; front it
    with an authenticating proxy (e.g., oauth2-proxy) for anything multi-user or internet-facing.
 
@@ -642,7 +643,7 @@ An LLM with shell access inside a cluster is a serious privilege surface. Baseli
 4. **Container spawning** — implement **option A** (kube tool) first; add DinD sidecar only if the
    real Docker API is required. Verify an agent can spawn a Job and read its logs.
 5. **Subagents** — exercise `subagent`/`workflow` fan-out and confirm child sessions persist/restart.
-6. **Security hardening** — NetworkPolicy, restricted PSS, least-privilege RBAC, secret manager,
+6. **Security hardening** — NetworkPolicy, baseline PSS, least-privilege RBAC, secret manager,
    authenticating proxy.
 7. **Backups** — volume snapshot schedule + a restore test.
 
