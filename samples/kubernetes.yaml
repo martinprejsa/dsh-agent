@@ -7,9 +7,10 @@
 #   kubectl -n harness port-forward svc/dsh 3080:80
 #   # open http://localhost:3080 — the launch token is in the Pod logs
 #
-# The agent can spawn containers through the privileged dind sidecar. It gets no
-# Kubernetes API credentials, so it cannot create Pods, mount volumes, or read
-# Secrets. See Implementation.md §6.
+# The agent spawns containers through the privileged dind sidecar (no cluster
+# identity) and reads cluster state through the read-only `dsh` ServiceAccount
+# below: get/list/watch on non-secret resources only. It cannot create Pods,
+# mount volumes, or read Secrets. See Implementation.md §6 and §7.5.
 #
 # Real cluster: push the image to a registry and change `image:` below.
 # Public exposure: see k8s/ingress.yaml (and set PUBLIC_URL / TRUSTED_HOST).
@@ -67,6 +68,80 @@ spec:
     requests:
       storage: 50Gi
 ---
+# Read-only cluster visibility. No secrets, no pods/exec|attach|portforward,
+# no serviceaccounts/token, no pods/log (logs leak secrets). These verbs are the
+# security boundary: nothing here can create, patch, or delete.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: dsh
+  namespace: harness
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: dsh-reader
+rules:
+  - apiGroups: [""]
+    resources:
+      - nodes
+      - namespaces
+      - pods
+      - replicationcontrollers
+      - services
+      - endpoints
+      - persistentvolumes
+      - persistentvolumeclaims
+      - configmaps
+      - events
+      - resourcequotas
+      - limitranges
+      - serviceaccounts
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["apps"]
+    resources: ["deployments", "replicasets", "daemonsets", "statefulsets"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["batch"]
+    resources: ["jobs", "cronjobs"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["ingresses", "ingressclasses", "networkpolicies"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["policy"]
+    resources: ["poddisruptionbudgets"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["autoscaling"]
+    resources: ["horizontalpodautoscalers"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["storage.k8s.io"]
+    resources: ["storageclasses", "volumeattachments"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["roles", "rolebindings", "clusterroles", "clusterrolebindings"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["apiextensions.k8s.io"]
+    resources: ["customresourcedefinitions"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: dsh-reader
+subjects:
+  - kind: ServiceAccount
+    name: dsh
+    namespace: harness
+roleRef:
+  kind: ClusterRole
+  name: dsh-reader
+  apiGroup: rbac.authorization.k8s.io
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -85,9 +160,9 @@ spec:
       labels:
         app: dsh
     spec:
-      # No Kubernetes credentials in the Pod: the container runtime below is the
-      # only way the agent runs code, and it cannot reach cluster resources.
-      automountServiceAccountToken: false
+      # Execution: the dind sidecar (no cluster identity). Observation: the
+      # read-only `dsh` ServiceAccount (get/list/watch, secrets excluded).
+      serviceAccountName: dsh
       securityContext:
         runAsUser: 0
         runAsGroup: 0
@@ -118,6 +193,8 @@ spec:
               value: tcp://127.0.0.1:2375
             - name: DOCKER_CONFIG
               value: /workspace/.docker
+            - name: KUBECONFIG
+              value: /workspace/.kube/config
           envFrom:
             - secretRef:
                 name: dsh-secrets

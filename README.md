@@ -2,8 +2,9 @@
 
 A minimal, self-hosted [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)
 (`dsh web`) deployment. Conversations and configuration live on a PersistentVolume;
-the agent can spawn subagents out of the box and run containers through a
-Docker-in-Docker sidecar — **without any Kubernetes API permissions**.
+the agent can spawn subagents out of the box, run containers through a
+Docker-in-Docker sidecar, and read cluster state with a **read-only** ServiceAccount
+(secrets excluded).
 
 ## Quick start (sample)
 
@@ -24,7 +25,7 @@ sample, then expose it via `k8s/ingress.yaml`.
 
 | Path | Purpose |
 |---|---|
-| `Dockerfile` | DSH web image plus the `docker` CLI |
+| `Dockerfile` | DSH web image plus the `docker` and `kubectl` CLIs |
 | `entrypoint.sh` | Seeds a fresh volume, then starts `dsh web` on the Pod IP |
 | `profile/` | Pristine `web` profile seeded on first start |
 | `k8s/` | Modular manifests: namespace, config, PVCs, Deployment, Service, Ingress |
@@ -94,12 +95,13 @@ docker build -t myapp . && docker run --rm myapp
 Two properties make this safer than teaching the agent to create Kubernetes
 objects:
 
-- **No cluster credentials.** The Pod sets `automountServiceAccountToken: false`
-  and there is no ServiceAccount, Role, or RoleBinding. The agent cannot create
-  Pods/Jobs, mount PVCs, read Secrets, or reach the API server.
 - **The daemon only knows its own filesystem.** Container layers live on an
   `emptyDir` (`docker-storage`), not a PVC. A container the agent spawns sees
   that scratch space and the image — not `/data`, `/workspace`, or the node.
+- **No write path to the cluster.** The dind sidecar has no cluster identity,
+  and the `dsh` ServiceAccount used for reading (below) grants only
+  `get`/`list`/`watch`, so the agent cannot create Pods/Jobs, mount PVCs, or
+  read Secrets.
 
 The tradeoff is that the sidecar is `privileged: true`, so the namespace enforces
 `pod-security.kubernetes.io/enforce: privileged`. Treat the whole Pod as a
@@ -119,6 +121,32 @@ Details:
   the `dind` container (path `/workspace`). Leave `/data` unmounted — that is
   where credentials and sessions live.
 - Local dev: `docker compose up --build` starts the same pair.
+
+## Reading cluster state
+
+The Pod runs with the `dsh` ServiceAccount, whose `dsh-reader` ClusterRole grants
+only `get`/`list`/`watch` on non-secret resources. The entrypoint writes an
+in-cluster kubeconfig (referencing the mounted token file, never copying it), so
+`kubectl` works out of the box:
+
+```sh
+kubectl get pods -A
+kubectl get nodes,deployments,services
+kubectl describe pod <name>
+```
+
+Deliberately excluded from the role — `k8s/rbac.yaml` documents each:
+
+- `secrets` (the requirement)
+- `pods/exec`, `pods/attach`, `pods/portforward` (write/attach, not "state")
+- `serviceaccounts/token` (minting tokens is escalation)
+- `pods/log` (logs routinely leak secrets — opt in if you need them)
+
+Because the agent's bash tool can read the mounted token and call the API
+directly, **these verbs are the security boundary**, not any wrapper. Nothing in
+the role can create, patch, or delete. Note that ConfigMaps are readable (they
+are part of state, but can contain plaintext secrets) — keep sensitive values in
+`Secret` objects, which the agent cannot read.
 
 ## Notes
 

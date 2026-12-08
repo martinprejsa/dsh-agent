@@ -81,7 +81,33 @@ if [ -n "${DOCKER_HOST:-}" ] && command -v docker >/dev/null 2>&1; then
 	fi
 fi
 
-# 5. DSH rejects the wildcard bind address, so bind one concrete address:
+# 5. Generate an in-cluster kubeconfig so `kubectl` works with no flags. The
+#    token file is referenced (not copied), and this only runs when the pod has
+#    a mounted ServiceAccount, so local compose stays unaffected.
+if [ -r /var/run/secrets/kubernetes.io/serviceaccount/token ]; then
+	mkdir -p /workspace/.kube
+	cat > /workspace/.kube/config <<KUBECONFIG
+apiVersion: v1
+kind: Config
+clusters:
+- cluster:
+    server: https://${KUBERNETES_SERVICE_HOST:-kubernetes.default.svc}:${KUBERNETES_SERVICE_PORT:-443}
+    certificate-authority: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+  name: in-cluster
+contexts:
+- context:
+    cluster: in-cluster
+    user: dsh
+  name: in-cluster
+current-context: in-cluster
+users:
+- user:
+    tokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
+  name: dsh
+KUBECONFIG
+fi
+
+# 6. DSH rejects the wildcard bind address, so bind one concrete address:
 #    the Pod IP when the downward API supplies it, otherwise the first
 #    non-loopback IPv4 (Docker's bridge address).
 HOST="${POD_IP:-}"

@@ -3,6 +3,7 @@ ARG NODE_TAG=24-bookworm
 FROM node:${NODE_TAG}
 
 ARG DSH_VERSION=0.2.2-rc.5
+ARG KUBECTL_VERSION=v1.32.0
 
 # git/curl for the agent's common tooling; bubblewrap backs DSH's process
 # sandbox; ripgrep powers fast file search.
@@ -28,10 +29,20 @@ RUN npm install -g --no-fund --no-audit \
       "@deepseek-ai/dsh@${DSH_VERSION}" pnpm \
  && npm cache clean --force
 
+# kubectl for reading cluster state through the read-only ServiceAccount. The
+# agent has no write permissions, so this is observation only (see rbac.yaml).
+RUN ARCH="$(dpkg --print-architecture)" \
+ && case "$ARCH" in amd64) A=amd64;; arm64) A=arm64;; *) A=amd64;; esac \
+ && curl -fsSL "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${A}/kubectl" \
+      -o /usr/local/bin/kubectl \
+ && chmod +x /usr/local/bin/kubectl \
+ && kubectl version --client=true
+
 ENV DSH_HOME=/data/dsh \
     DSH_WORKSPACE_HOME=/data/dsh \
     DOCKER_HOST=tcp://127.0.0.1:2375 \
-    DOCKER_CONFIG=/workspace/.docker
+    DOCKER_CONFIG=/workspace/.docker \
+    KUBECONFIG=/workspace/.kube/config
 
 # The pristine web profile; the entrypoint copies it into $DSH_HOME only on a
 # fresh volume.

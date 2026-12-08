@@ -21,8 +21,9 @@ decision, because DSH ships no native "docker" tool (verified: `docs/` has no do
 hit is the unrelated `is-docker` npm dependency).
 
 **Decision (implemented, §6):** the agent drives a Docker CLI backed by a privileged `dind`
-sidecar in the same Pod, and receives **no Kubernetes API credentials at all**. Container
-spawning is bounded by the Pod, not by RBAC, so "mount a volume" is not expressible.
+sidecar in the same Pod — so container *execution* is bounded by the Pod, not by RBAC, and
+"mount a volume" is not expressible. For *reading* cluster state it holds a strictly read-only
+ServiceAccount (`get`/`list`/`watch`, secrets excluded — §7.5).
 
 ---
 
@@ -214,11 +215,12 @@ harness/
 ```
 
 Implemented layout: `Dockerfile`, `entrypoint.sh` (seeds `$DSH_HOME` only when absent, waits
-briefly for the sidecar, binds the Pod IP), `profile/` (pristine `web` profile), `k8s/`
-manifests, and `samples/kubernetes.yaml`. There is **no custom tool plugin and no
-ServiceAccount**: container spawning is the `docker` CLI talking to the sidecar. Seeding is
-idempotent — the profile and `storages/workspace.json` are written only when missing, so
-restarts never overwrite conversations or configuration.
+briefly for the sidecar, generates the in-cluster kubeconfig, binds the Pod IP), `profile/`
+(pristine `web` profile), `k8s/` manifests, and `samples/kubernetes.yaml`. There is **no custom
+tool plugin**: execution is the `docker` CLI talking to the sidecar, and observation is plain
+`kubectl` against the read-only ServiceAccount. Seeding is idempotent — the profile and
+`storages/workspace.json` are written only when missing, so restarts never overwrite
+conversations or configuration.
 
 ---
 
@@ -335,7 +337,8 @@ read, and `curl` reaches the API server directly, so a well-behaved `kube_run` t
 security boundary — **the token is the permission, not the tool.** Tightening RBAC cannot fix this,
 because the verbs needed to run a Job are the verbs needed to create an arbitrary Pod. The only
 sound answers are an admission policy that allow-lists the pod spec, or moving the runtime inside
-the Pod. This document takes the second: no token, no cluster permissions.
+the Pod. This document takes the second for *execution*, and grants the cluster a separate,
+read-only identity for *observation* only (§7.5).
 
 ### 6.2 The implemented design: a dind sidecar
 
@@ -350,12 +353,13 @@ than admission policy, because there is no spec field left to police.
 
 ```yaml
 # k8s/deployment.yaml (excerpt)
-      automountServiceAccountToken: false      # no API access at all
+      serviceAccountName: dsh                   # read-only; see §7.5
       containers:
         - name: app
           env:
             - { name: DOCKER_HOST,   value: "tcp://127.0.0.1:2375" }
             - { name: DOCKER_CONFIG, value: "/workspace/.docker" }
+            - { name: KUBECONFIG,    value: "/workspace/.kube/config" }
         - name: dind
           image: docker:27-dind
           args: ["--host=tcp://127.0.0.1:2375", "--tls=false"]
@@ -382,8 +386,9 @@ Rules that come with it:
 ### 6.3 Residual risk, and the one upgrade worth having
 
 The honest downside: `privileged` puts a Docker daemon next to an LLM with shell access, so a
-container escape is a node compromise. Two things bound it — the Pod is single-tenant, and it holds
-no cluster credentials, so a compromised agent gains nothing *cluster-side*. If the daemon itself
+container escape is a node compromise. Two things bound it — the Pod is single-tenant, and the only
+cluster identity it holds is the read-only observer from §7.5, so a compromised agent can still not
+write anything cluster-side. If the daemon itself
 must be untrusted, run the same two containers under a hardened runtime class:
 
 ```yaml
@@ -426,7 +431,7 @@ spec:
   template:
     metadata: { labels: { app: dsh } }
     spec:
-      automountServiceAccountToken: false   # no Kubernetes API access (see §6)
+      serviceAccountName: dsh                 # read-only observation (§7.5)
       securityContext: { runAsUser: 0, runAsGroup: 0, seccompProfile: { type: RuntimeDefault } }
       containers:
         - name: app
@@ -434,6 +439,7 @@ spec:
           env:
             - { name: DOCKER_HOST,   value: "tcp://127.0.0.1:2375" }
             - { name: DOCKER_CONFIG, value: "/workspace/.docker" }
+            - { name: KUBECONFIG,    value: "/workspace/.kube/config" }
           ports: [{ name: http, containerPort: 3080 }]
           # TCP probes: there is no confirmed dedicated health route yet (§14).
           readinessProbe: { tcpSocket: { port: 3080 }, initialDelaySeconds: 10, periodSeconds: 10 }
@@ -506,15 +512,30 @@ Ingress must satisfy the proxy contract from §2.5: preserve `Host`, forward Web
 (if mounted under a prefix) strip it and rewrite cookies. TLS terminates at the Ingress; set
 `PUBLIC_URL` to the external `https://…` root and `TRUSTED_HOST` to the browser-visible authority.
 
-### 7.5 RBAC: none
+### 7.5 RBAC: read-only observation
 
-There is no ServiceAccount, no Role, no RoleBinding, and the Pod sets
-`automountServiceAccountToken: false`. That is the whole point of §6: the agent's only way to run
-code is the sidecar's Docker daemon, which has no cluster identity.
+The Pod runs with a `dsh` ServiceAccount bound to the cluster-scoped `dsh-reader` ClusterRole
+(`k8s/rbac.yaml`). The role grants only `get`, `list`, and `watch`, and only on non-secret
+resources: pods, nodes, namespaces, workloads, services, ingresses, events, PVs/PVCs, configmaps,
+RBAC objects, CRDs, and so on.
 
-If a future feature needs the API server, add a narrowly scoped Role in a dedicated namespace — and
-re-read §6.1 first, because `create` on Jobs or Pods re-opens the volume-mount hole no matter how
-small the rest of the grant is.
+Excluded on purpose, each noted in `k8s/rbac.yaml`:
+
+- `secrets` — the requirement;
+- `pods/exec`, `pods/attach`, `pods/portforward` — write/attach, not "state";
+- `serviceaccounts/token` — minting tokens is escalation;
+- `pods/log` — logs routinely leak secrets (opt in if you accept that).
+
+Because the bash tool can read the mounted token and call the API directly, **these verbs are the
+security boundary** — there is no wrapper tool, just `kubectl` (installed in the image) pointing at
+the kubeconfig the entrypoint writes from the mounted token file. Nothing in the role can create,
+patch, or delete. Two honest caveats: ConfigMaps are readable and may hold plaintext secrets, and
+cluster-wide read means the agent can enumerate node IPs, pod specs, and RBAC bindings. Keep
+sensitive values in `Secret` objects, and namespace-scope the role if you only need one namespace.
+
+Do not regress toward §6.1: adding `create` on Jobs or Pods re-opens the volume-mount hole no
+matter how small the rest of the grant is. If a feature ever needs to write, keep the write path in
+the dind sidecar, not in this ServiceAccount.
 
 ---
 
@@ -619,8 +640,9 @@ under `$DSH_HOME` (§2.1), per-user isolation is just "give each Pod a distinct 
 
 An LLM with shell access inside a cluster is a serious privilege surface. Baseline:
 
-1. **No ServiceAccount** — `automountServiceAccountToken: false`, no Role/RoleBinding. The agent has
-   no Kubernetes identity, so a compromised session cannot read Secrets or create Pods.
+1. **Read-only ServiceAccount** — `get`/`list`/`watch` only, `secrets` and the exec/attach/portforward/
+   token/log subresources excluded (§7.5). The agent has no way to create, patch, or delete, so a
+   compromised session cannot mount a PVC, mint a token, or read Secrets.
 2. **Dedicated namespace** + `NetworkPolicy` default-deny (egress only to the model API and
    container registries; ingress only from the Ingress).
 3. **Exactly one privileged container** — the dind sidecar — with an `emptyDir` docker store and no
@@ -658,9 +680,10 @@ An LLM with shell access inside a cluster is a serious privilege surface. Baseli
 2. **PVC + single-replica Deployment + Service + Ingress** — get `dsh web` reachable and verify a
    conversation survives `kubectl delete pod` (reschedule onto the same PVC).
 3. **Config persistence** — change a provider/setting in the UI, restart the Pod, verify it sticks.
-4. **Container spawning** — the dind sidecar + Docker CLI (§6), with `automountServiceAccountToken:
-   false` and no RBAC. Verify the agent can `docker run`, build an image, and that a container it
-   spawns cannot see `/data` or `/workspace`.
+4. **Container spawning** — the dind sidecar + Docker CLI (§6). Verify the agent can `docker run`,
+   build an image, and that a container it spawns cannot see `/data` or `/workspace`.
+4b. **Cluster read** — confirm `kubectl get pods -A` works and that `kubectl get secrets` and
+   `kubectl exec` are denied.
 5. **Subagents** — exercise `subagent`/`workflow` fan-out and confirm child sessions persist/restart.
 6. **Security hardening** — NetworkPolicy, secret manager, authenticating proxy, and (if available) a
    `sysbox`/`gvisor` runtime class so dind no longer needs `privileged` (§6.3).
@@ -679,8 +702,8 @@ An LLM with shell access inside a cluster is a serious privilege surface. Baseli
 5. **Hardened runtime class** for the dind sidecar (`sysbox`/`gvisor`/`kata`) — needs a platform
    install on every node; until then the sidecar stays `privileged` (§6.3).
 
-Settled: container spawning is Docker-in-Docker inside the Pod, with no Kubernetes API credentials
-(§6).
+Settled: container execution is Docker-in-Docker inside the Pod (§6), and cluster observation is a
+read-only `get`/`list`/`watch` ServiceAccount with `secrets` excluded (§7.5).
 
 ---
 
