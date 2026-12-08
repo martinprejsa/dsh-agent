@@ -1,7 +1,7 @@
 apiVersion: v1
 kind: Namespace
 metadata:
-  name: harness
+  name: dsh
   labels:
     # The dind sidecar requires privileged:true, which `baseline` rejects. The
     # isolation story is the Pod itself: no ServiceAccount token is mounted, the

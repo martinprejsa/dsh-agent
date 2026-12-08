@@ -15,7 +15,7 @@ apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: dsh
-  namespace: harness
+  namespace: dsh
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -76,7 +76,7 @@ metadata:
 subjects:
   - kind: ServiceAccount
     name: dsh
-    namespace: harness
+    namespace: dsh
 roleRef:
   kind: ClusterRole
   name: dsh-reader

@@ -4,7 +4,7 @@
 #   docker build -t dsh-harness:latest .
 #   minikube image load dsh-harness:latest      # or: kind load docker-image dsh-harness:latest
 #   kubectl apply -f samples/kubernetes.yaml
-#   kubectl -n harness port-forward svc/dsh 3080:80
+#   kubectl -n dsh port-forward svc/dsh 3080:80
 #   # open http://localhost:3080 — the launch token is in the Pod logs
 #
 # The agent spawns containers through the privileged dind sidecar (no cluster
@@ -18,7 +18,7 @@
 apiVersion: v1
 kind: Namespace
 metadata:
-  name: harness
+  name: dsh
   labels:
     # Required by the privileged dind sidecar.
     pod-security.kubernetes.io/enforce: privileged
@@ -29,7 +29,7 @@ apiVersion: v1
 kind: ConfigMap
 metadata:
   name: dsh-config
-  namespace: harness
+  namespace: dsh
 data:
   # Port-forward testing: keep localhost. For Ingress, set your real host here.
   PUBLIC_URL: "http://localhost:3080"
@@ -41,7 +41,7 @@ apiVersion: v1
 kind: Secret
 metadata:
   name: dsh-secrets
-  namespace: harness
+  namespace: dsh
 type: Opaque
 stringData:
   DEEPSEEK_API_KEY: ""
@@ -50,7 +50,7 @@ apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
   name: dsh-data
-  namespace: harness
+  namespace: dsh
 spec:
   accessModes: [ReadWriteOnce]
   resources:
@@ -61,7 +61,7 @@ apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
   name: dsh-workspace
-  namespace: harness
+  namespace: dsh
 spec:
   accessModes: [ReadWriteOnce]
   resources:
@@ -75,7 +75,7 @@ apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: dsh
-  namespace: harness
+  namespace: dsh
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -136,7 +136,7 @@ metadata:
 subjects:
   - kind: ServiceAccount
     name: dsh
-    namespace: harness
+    namespace: dsh
 roleRef:
   kind: ClusterRole
   name: dsh-reader
@@ -146,7 +146,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: dsh
-  namespace: harness
+  namespace: dsh
 spec:
   # DSH session storage is single-writer: keep exactly one replica.
   replicas: 1
@@ -263,7 +263,7 @@ apiVersion: v1
 kind: Service
 metadata:
   name: dsh
-  namespace: harness
+  namespace: dsh
 spec:
   selector:
     app: dsh

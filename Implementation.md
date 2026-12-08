@@ -423,7 +423,7 @@ reschedule (a lone replica is fine for a self-hosted assistant; it is not a mult
 ```yaml
 apiVersion: apps/v1
 kind: Deployment
-metadata: { name: dsh, namespace: harness }
+metadata: { name: dsh, namespace: dsh }
 spec:
   replicas: 1
   strategy: { type: Recreate }              # single writer: never two processes on one PVC
@@ -476,7 +476,7 @@ correct.
 ```yaml
 apiVersion: v1
 kind: PersistentVolumeClaim
-metadata: { name: dsh-data, namespace: harness }
+metadata: { name: dsh-data, namespace: dsh }
 spec:
   accessModes: [ReadWriteOnce]
   storageClassName: standard            # pick your block storage class
@@ -484,7 +484,7 @@ spec:
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim
-metadata: { name: dsh-workspace, namespace: harness }
+metadata: { name: dsh-workspace, namespace: dsh }
 spec:
   accessModes: [ReadWriteOnce]
   storageClassName: standard
@@ -502,7 +502,7 @@ Backup: the only things that matter are `$DSH_HOME/sessions/**`,
 ```yaml
 apiVersion: v1
 kind: Service
-metadata: { name: dsh, namespace: harness }
+metadata: { name: dsh, namespace: dsh }
 spec:
   selector: { app: dsh }
   ports: [{ name: http, port: 80, targetPort: 3080 }]

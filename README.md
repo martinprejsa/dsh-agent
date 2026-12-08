@@ -14,7 +14,7 @@ Docker-in-Docker sidecar, and read cluster state with a **read-only** ServiceAcc
 docker build -t dsh-harness:latest .
 minikube image load dsh-harness:latest          # or: kind load docker-image dsh-harness:latest
 kubectl apply -f samples/kubernetes.yaml
-kubectl -n harness port-forward svc/dsh 3080:80
+kubectl -n dsh port-forward svc/dsh 3080:80
 # open http://localhost:3080 — the launch token is printed in the Pod logs
 ```
 
@@ -62,7 +62,7 @@ kubectl apply -f k8s/
 For a quick local check without Ingress:
 
 ```sh
-kubectl -n harness port-forward svc/dsh 3080:80
+kubectl -n dsh port-forward svc/dsh 3080:80
 ```
 
 ## Persistence

@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: dsh
-  namespace: harness
+  namespace: dsh
 spec:
   # Single-writer session persistence: never run two replicas on one volume.
   replicas: 1
