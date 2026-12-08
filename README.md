@@ -29,7 +29,6 @@ sample, then expose it via `k8s/ingress.yaml`.
 | `profile/` | Pristine `web` profile seeded on first start |
 | `k8s/` | Modular manifests: namespace, config, PVCs, Deployment, Service, Ingress |
 | `samples/` | All-in-one `kubernetes.yaml` for a quick `kubectl apply` |
-| `scripts/` | Build-host setup (`install-docker-rocky.sh`) |
 | `Implementation.md` | Full design and rationale |
 
 ## Build
@@ -44,18 +43,6 @@ Push it to your registry and set `spec.template.spec.containers[0].image` in
 On every push to `master`, `.github/workflows/publish.yaml` builds and pushes
 `ghcr.io/<owner>/<repo>:latest` (plus `:sha-<commit>`). Point `image:` at that
 reference to deploy CI-built images.
-
-### Install Docker on Rocky Linux
-
-If the build host has no Docker yet:
-
-```sh
-sudo ./scripts/install-docker-rocky.sh
-newgrp docker   # apply the new group in this shell (or log out and back in)
-```
-
-The script uses Docker's official CE repository, installs `docker-ce`,
-`buildx`, and `compose`, and enables the service. It targets Rocky 8/9/10.
 
 ## Deploy
 

@@ -210,8 +210,7 @@ harness/
 │   └── ingress.yaml
 │
 ├── profile/                     # pristine `web` profile seeded on a fresh volume
-├── samples/                     # all-in-one kubernetes.yaml for a quick apply
-└── scripts/                     # build-host helpers
+└── samples/                     # all-in-one kubernetes.yaml for a quick apply
 ```
 
 Implemented layout: `Dockerfile`, `entrypoint.sh` (seeds `$DSH_HOME` only when absent, waits
