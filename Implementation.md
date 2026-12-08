@@ -288,7 +288,7 @@ ENTRYPOINT ["/usr/local/bin/dsh-entrypoint"]
    must never block the GUI.
 5. Bind one concrete address, because DSH rejects the wildcard: the Pod IP from the downward API,
    else the first non-loopback IPv4.
-6. `exec dsh web --host "$HOST" --port 3080 --public-url "${PUBLIC_URL}" --trusted-host "${TRUSTED_HOST}"`.
+6. `exec dsh web --host "$HOST" --port 3080 --no-open --public-url "${PUBLIC_URL}" --trusted-host "${TRUSTED_HOST}"`.
 
 Runs as **root** (`USER root`, uid 0) so the harness can write volumes and drive the bubblewrap
 sandbox without ownership friction. The namespace must therefore enforce `privileged` rather than

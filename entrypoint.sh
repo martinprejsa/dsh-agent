@@ -115,7 +115,7 @@ if [ -z "$HOST" ]; then
 	HOST="$(node -e 'const os=require("os");for(const l of Object.values(os.networkInterfaces()))for(const a of l||[])if(a.family==="IPv4"&&!a.internal){console.log(a.address);process.exit(0)}')"
 fi
 HOST="${HOST:-127.0.0.1}"
-set -- dsh web --host "$HOST" --port "${DSH_PORT:-3080}"
+set -- dsh web --host "$HOST" --port "${DSH_PORT:-3080}" --no-open
 if [ -n "${PUBLIC_URL:-}" ]; then
 	set -- "$@" --public-url "$PUBLIC_URL"
 fi
