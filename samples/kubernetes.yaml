@@ -7,6 +7,10 @@
 #   kubectl -n harness port-forward svc/dsh 3080:80
 #   # open http://localhost:3080 — the launch token is in the Pod logs
 #
+# The agent can spawn containers through the privileged dind sidecar. It gets no
+# Kubernetes API credentials, so it cannot create Pods, mount volumes, or read
+# Secrets. See Implementation.md §6.
+#
 # Real cluster: push the image to a registry and change `image:` below.
 # Public exposure: see k8s/ingress.yaml (and set PUBLIC_URL / TRUSTED_HOST).
 ---
@@ -14,43 +18,11 @@ apiVersion: v1
 kind: Namespace
 metadata:
   name: harness
----
-# ServiceAccount + scoped Role for the kube_run tool (creates Jobs, reads logs).
-apiVersion: v1
-kind: ServiceAccount
-metadata:
-  name: dsh
-  namespace: harness
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
-metadata:
-  name: dsh-ephemeral
-  namespace: harness
-rules:
-  - apiGroups: ["batch"]
-    resources: ["jobs"]
-    verbs: ["get", "list", "watch", "create", "delete"]
-  - apiGroups: [""]
-    resources: ["pods"]
-    verbs: ["get", "list", "watch"]
-  - apiGroups: [""]
-    resources: ["pods/log"]
-    verbs: ["get"]
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata:
-  name: dsh-ephemeral
-  namespace: harness
-subjects:
-  - kind: ServiceAccount
-    name: dsh
-    namespace: harness
-roleRef:
-  kind: Role
-  name: dsh-ephemeral
-  apiGroup: rbac.authorization.k8s.io
+  labels:
+    # Required by the privileged dind sidecar.
+    pod-security.kubernetes.io/enforce: privileged
+    pod-security.kubernetes.io/audit: privileged
+    pod-security.kubernetes.io/warn: privileged
 ---
 apiVersion: v1
 kind: ConfigMap
@@ -113,10 +85,12 @@ spec:
       labels:
         app: dsh
     spec:
-      serviceAccountName: dsh
+      # No Kubernetes credentials in the Pod: the container runtime below is the
+      # only way the agent runs code, and it cannot reach cluster resources.
+      automountServiceAccountToken: false
       securityContext:
-        runAsNonRoot: true
-        fsGroup: 1000
+        runAsUser: 0
+        runAsGroup: 0
         seccompProfile:
           type: RuntimeDefault
       containers:
@@ -140,10 +114,10 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: status.podIP
-            - name: POD_NAMESPACE
-              valueFrom:
-                fieldRef:
-                  fieldPath: metadata.namespace
+            - name: DOCKER_HOST
+              value: tcp://127.0.0.1:2375
+            - name: DOCKER_CONFIG
+              value: /workspace/.docker
           envFrom:
             - secretRef:
                 name: dsh-secrets
@@ -170,13 +144,33 @@ spec:
               memory: 4Gi
           securityContext:
             allowPrivilegeEscalation: false
-            capabilities:
-              drop: ["ALL"]
           volumeMounts:
             - name: data
               mountPath: /data
             - name: workspace
               mountPath: /workspace
+
+        - name: dind
+          image: docker:27-dind
+          imagePullPolicy: IfNotPresent
+          args: ["--host=tcp://127.0.0.1:2375", "--tls=false"]
+          securityContext:
+            privileged: true
+            seccompProfile:
+              type: Unconfined
+          env:
+            - name: DOCKER_TLS_CERTDIR
+              value: ""
+          resources:
+            requests:
+              cpu: 250m
+              memory: 512Mi
+            limits:
+              cpu: "2"
+              memory: 4Gi
+          volumeMounts:
+            - name: docker-storage
+              mountPath: /var/lib/docker
       volumes:
         - name: data
           persistentVolumeClaim:
@@ -184,6 +178,9 @@ spec:
         - name: workspace
           persistentVolumeClaim:
             claimName: dsh-workspace
+        - name: docker-storage
+          emptyDir:
+            sizeLimit: 20Gi
 ---
 apiVersion: v1
 kind: Service

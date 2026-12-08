@@ -20,6 +20,10 @@ need Kubernetes plumbing, not new code. Item 3 (containers) is the only one that
 decision, because DSH ships no native "docker" tool (verified: `docs/` has no docker tool; the only
 hit is the unrelated `is-docker` npm dependency).
 
+**Decision (implemented, §6):** the agent drives a Docker CLI backed by a privileged `dind`
+sidecar in the same Pod, and receives **no Kubernetes API credentials at all**. Container
+spawning is bounded by the Pod, not by RBAC, so "mount a volume" is not expressible.
+
 ---
 
 ## 2. DSH facts that shape the design
@@ -117,7 +121,9 @@ The design work is deciding *which* container backend to expose and *how* to let
 - talk to the daemon over **TCP** (`tcp://dind:2375`) so no socket file is involved (still needs the
   network leg, which the sandbox does not restrict).
 
-Prefer TCP-to-a-sidecar or a dedicated k8s-native tool (§6) to keep the socket off the sandbox path.
+The implemented design takes the **TCP-to-a-sidecar** path (§6): a `dind` sidecar listening on
+`tcp://127.0.0.1:2375`, so no socket file ever enters the sandbox policy and `workspace-write`
+stays on.
 
 ### 2.4 Subagents are native
 
@@ -168,16 +174,16 @@ installed in the image — optional, §9.)
                           │         │ PVC (RWO): $DSH_HOME + /workspace │
                           │         └──────────────────────────────┘   │
                           │                                              │
-                          │  ┌───────────────┐   ┌────────────────────┐  │
-                          │  │ dind sidecar   │◄──│ k8s-native "kube" │  │
-                          │  │ (optional)     │   │ tool (optional)   │  │
-                          │  └───────────────┘   └────────────────────┘  │
+                          │  ┌──────────────────────┐                 │
+                          │  │ dind sidecar          │◄── docker CLI    │
+                          │  │ (privileged)          │    over TCP      │
+                          │  └──────────────────────┘                 │
                           └──────────────────────────────────────────────┘
 ```
 
-Two container-spawning strategies are offered (§6): a `docker:dind` **sidecar** (DinD) or a
-**Kubernetes-native tool** that schedules ephemeral Pods/Jobs via the in-cluster ServiceAccount.
-Pick one; the doc recommends k8s-native by default.
+Container spawning uses a `docker:dind` **sidecar** in the same Pod (§6). The Pod carries no
+ServiceAccount token, so the agent has no path to the Kubernetes API and cannot create
+Pods/Jobs, mount a PVC or `hostPath`, or read Secrets.
 
 ---
 
@@ -189,40 +195,31 @@ Keep this as a normal Git repo (Helm chart + Dockerfile + optional plugin bundle
 harness/
 ├── Implementation.md            # this document
 ├── README.md                    # quickstart + how to build/deploy
-├── Dockerfile                   # DSH web image (extends the existing prototype)
+├── Dockerfile                   # DSH web image + docker CLI
 ├── .dockerignore
 ├── entrypoint.sh                # seed default workspace + compute pod-ip --host, then exec dsh web
-├── compose.yaml                 # (optional) local dev via docker compose
+├── compose.yaml                 # local dev: harness + dind
 │
-├── k8s/                         # plain manifests (gitops-friendly), or:
-│   ├── namespace.yaml
-│   ├── rbac.yaml                # ServiceAccount + Role/RoleBinding for the kube tool (optional)
-│   ├── configmap.yaml           # non-secret env: public URL, trusted host, sandbox default, etc.
+├── k8s/                         # plain manifests (gitops-friendly)
+│   ├── namespace.yaml           # + privileged Pod Security Standard label (dind)
+│   ├── configmap.yaml           # non-secret env: public URL, trusted host, etc.
 │   ├── secret.yaml              # model API keys / TLS material (kubectl seal / SOPS / ExternalSecrets)
-│   ├── pvc.yaml                 # ReadWriteOnce volume for $DSH_HOME + workspace
-│   ├── deployment.yaml          # replicas:1, two containers (app + optional dind), probes, securityContext
+│   ├── pvc.yaml                 # ReadWriteOnce volumes for $DSH_HOME + workspace
+│   ├── deployment.yaml          # replicas:1, app + dind, probes, securityContext
 │   ├── service.yaml
 │   └── ingress.yaml
 │
-├── helm/                        # (optional) parameterized chart wrapping the same k8s/ files
-│   ├── Chart.yaml
-│   ├── values.yaml
-│   └── templates/...
-│
-└── plugins/                     # (optional) custom bundle(s) for extra tools
-    └── kube-tool/               # example: a "kube" tool to spawn Pods/Jobs (see §6.3)
-        ├── package.json         # name + dsh.bundle.patch
-        ├── cordis.patch.yml     # insert a tool plugin
-        └── src/index.js
+├── profile/                     # pristine `web` profile seeded on a fresh volume
+├── samples/                     # all-in-one kubernetes.yaml for a quick apply
+└── scripts/                     # build-host helpers
 ```
 
-Implemented layout: `Dockerfile`, `entrypoint.sh` (seeds `$DSH_HOME` only when
-absent, binds the Pod IP), `profile/` (pristine `web` profile that includes the
-`kube_run` bundle), `plugins/kube-tool/` (dependency-free tool plugin), and `k8s/`
-manifests. The earlier `/workspace` prototype (`dsh-entrypoint.sh`, `run.sh`, and
-its raylib/X11 toolchain) was removed. Seeding is idempotent — the profile and
-`storages/workspace.json` are written only when missing, so restarts never
-overwrite conversations or configuration.
+Implemented layout: `Dockerfile`, `entrypoint.sh` (seeds `$DSH_HOME` only when absent, waits
+briefly for the sidecar, binds the Pod IP), `profile/` (pristine `web` profile), `k8s/`
+manifests, and `samples/kubernetes.yaml`. There is **no custom tool plugin and no
+ServiceAccount**: container spawning is the `docker` CLI talking to the sidecar. Seeding is
+idempotent — the profile and `storages/workspace.json` are written only when missing, so
+restarts never overwrite conversations or configuration.
 
 ---
 
@@ -245,6 +242,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       bubblewrap procps ripgrep \
     && rm -rf /var/lib/apt/lists/*
 
+# --- docker CLI (client only) ------------------------------------------------
+# The daemon lives in the dind sidecar; this image never runs or needs one.
+RUN install -m 0755 -d /etc/apt/keyrings \
+ && curl -fsSL https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc \
+ && chmod a+r /etc/apt/keyrings/docker.asc \
+ && echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian bookworm stable" \
+      > /etc/apt/sources.list.d/docker.list \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends docker-ce-cli docker-compose-plugin \
+ && rm -rf /var/lib/apt/lists/*
+
 # --- dsh -------------------------------------------------------------------
 # pnpm because `dsh plugin` and profile init forward to it.
 RUN npm install -g --no-fund --no-audit \
@@ -252,9 +260,11 @@ RUN npm install -g --no-fund --no-audit \
     && npm cache clean --force
 
 # --- durable state -----------------------------------------------------------
-# $DSH_HOME (default /home/node/.dsh) and the workspace root are mounted from PVCs at runtime.
+# $DSH_HOME and the workspace root are mounted from PVCs at runtime.
 ENV DSH_HOME=/data/dsh \
-    DSH_WORKSPACE_HOME=/data/dsh
+    DSH_WORKSPACE_HOME=/data/dsh \
+    DOCKER_HOST=tcp://127.0.0.1:2375 \
+    DOCKER_CONFIG=/workspace/.docker
 RUN mkdir -p /workspace /data && chown -R node:node /workspace /data
 WORKDIR /workspace
 
@@ -264,20 +274,24 @@ RUN chmod +x /usr/local/bin/dsh-entrypoint
 
 USER root
 ENTRYPOINT ["/usr/local/bin/dsh-entrypoint"]
-CMD ["dsh", "web"]
 ```
 
-`entrypoint.sh` responsibilities (reuse the seeding heredoc from the existing `dsh-entrypoint.sh`):
+`entrypoint.sh` responsibilities:
 
-1. Seed `/workspace` as the default Workspace **only if** `$DSH_HOME/storages/workspace.json` is
+1. Seed `$DSH_HOME/profiles/web` from the image **only if** absent.
+2. Seed `/workspace` as the default Workspace **only if** `$DSH_HOME/storages/workspace.json` is
    absent (idempotent — never overwrite an existing registry).
-2. Compute the Pod IP for the bind address, because DSH rejects the wildcard address:
-   `HOST="$(hostname -i)"`.
-3. `exec dsh web --host "$HOST" --port 3080 --public-url "${PUBLIC_URL}" --trusted-host "${TRUSTED_HOST}"`.
+3. Create `/workspace/.docker` so the Docker CLI's own config stays inside the writable root
+   (`$HOME` is outside it and `workspace-write` denies it).
+4. Wait up to 30 s for the dind sidecar (`docker version`), then start anyway: a slow sidecar
+   must never block the GUI.
+5. Bind one concrete address, because DSH rejects the wildcard: the Pod IP from the downward API,
+   else the first non-loopback IPv4.
+6. `exec dsh web --host "$HOST" --port 3080 --public-url "${PUBLIC_URL}" --trusted-host "${TRUSTED_HOST}"`.
 
 Runs as **root** (`USER root`, uid 0) so the harness can write volumes and drive the bubblewrap
-sandbox without ownership friction. This forgoes the `restricted` Pod Security Standard; use a
-`baseline` namespace policy instead.
+sandbox without ownership friction. The namespace must therefore enforce `privileged` rather than
+`baseline` or `restricted` — the dind sidecar requires it regardless (§6).
 
 ### Image size / rebuild strategy
 
@@ -294,70 +308,99 @@ sandbox without ownership friction. This forgoes the `restricted` Pod Security S
 ## 6. Spawning containers — the decision
 
 DSH has no docker tool, so "spawn containers" reduces to "give the bash tool a container backend" or
-"add a custom tool". Rank the options:
+"add a custom tool". The deciding constraint is not convenience but **what the agent can touch once
+it misbehaves**: a runtime inside the Pod can only see the Pod, whereas a Kubernetes API credential
+reaches everything the ServiceAccount is allowed to reference. The options:
 
 | # | Option | How it works | K8s fit / security | Verdict |
 |---|---|---|---|---|
-| A | **Kubernetes-native tool** (custom plugin) | A `kube` tool calls the K8s API (in-cluster ServiceAccount) to create ephemeral Pods/Jobs with the desired image; streams logs; deletes on completion. | Most idiomatic. No privileged Pod, no Docker daemon, least-privilege RBAC on a scoped namespace. Survives on containerd/CRI-O clusters. | **Recommended default** |
-| B | **`docker:dind` sidecar** | Second container runs the Docker daemon; app talks `tcp://127.0.0.1:2375` (share the Pod network) or a socket via `emptyDir`. | Works on any cluster, but the dind container is **privileged**; often blocked by Pod Security Standards / admission. Adds a kernel-runtime dependency. | Acceptable fallback; needs `privileged: true` |
+| A | **Kubernetes-native tool** (custom plugin) | A `kube` tool calls the K8s API (in-cluster ServiceAccount) to create ephemeral Pods/Jobs with the desired image; streams logs; deletes on completion. | Most idiomatic. No privileged Pod, no Docker daemon, least-privilege RBAC on a scoped namespace. Survives on containerd/CRI-O clusters. | **Rejected** — the SA can mount PVCs; see §6.1 |
+| B | **`docker:dind` sidecar** | Second container runs the Docker daemon; app talks `tcp://127.0.0.1:2375` (share the Pod network) or a socket via `emptyDir`. | Works on any cluster, but the dind container is **privileged**; often blocked by Pod Security Standards / admission. Adds a kernel-runtime dependency. | **Implemented** — needs `privileged: true` |
 | C | **Mount host `/var/run/docker.sock`** | App uses the node's Docker daemon directly. | Rarely available on managed k8s (GKE/EKS/AKS use containerd/CRI-O); mounting the node socket is a huge privilege escalation. | Avoid in shared clusters |
-| D | **Rootless Podman/Buildah** | Replace docker CLI with rootless container tools in the same image. | No daemon, no privileged needed for many cases; heavier image; some tooling still expects docker. | Good middle ground for *builds* |
+| D | **Rootless Podman/Buildah** | Replace docker CLI with rootless container tools in the same image. | No daemon, no privileged needed for many cases; heavier image; some tooling still expects docker. | Rejected here — see §6.3 |
 | E | **Kaniko / BuildKit (build only)** | Build images only (no `run`). | Great for CI-style image builds; does **not** satisfy "spawn/run containers". | Complement, not substitute |
 
-### 6.1 Recommendation
+### 6.1 Why (A) fails — the Job template *is* the permission
 
-**Default to (A) Kubernetes-native**, optionally pair with (D) rootless Podman for local-style
-`docker` commands and (E) Kaniko for image builds. Use (B) DinD **only** if you must expose a real
-Docker API (e.g., the agent drives `docker compose`) and your cluster permits privileged Pods.
+`create` on `jobs` is indistinguishable from `create` on `pods`, because the Job's `spec.template`
+comes from the caller. With it the agent can:
 
-### 6.2 DinD answer to your direct question
+- mount any PVC in the namespace (`persistentVolumeClaim`) — including the volume holding
+  `.credentials.yaml` and every session log;
+- mount a node path (`hostPath`), or set `hostNetwork` / `hostPID`;
+- read any Secret as an environment variable (`env.valueFrom.secretKeyRef`);
+- run `privileged`, or point `serviceAccountName` at a more powerful identity.
 
-> Is a docker-in-docker image okay in a Kubernetes container?
+Nothing in the tool's own manifest helps. The ServiceAccount token is a file the bash tool can
+read, and `curl` reaches the API server directly, so a well-behaved `kube_run` tool is not a
+security boundary — **the token is the permission, not the tool.** Tightening RBAC cannot fix this,
+because the verbs needed to run a Job are the verbs needed to create an arbitrary Pod. The only
+sound answers are an admission policy that allow-lists the pod spec, or moving the runtime inside
+the Pod. This document takes the second: no token, no cluster permissions.
 
-**It works, but it is discouraged for production.** Concretely:
+### 6.2 The implemented design: a dind sidecar
 
-- `docker:dind` needs `securityContext.privileged: true` (or a large capability set + a
-  `dind`-specific storage mount). On clusters enforcing **Pod Security Standards `restricted`** or
-  policies (OPA/Gatekeeper, Kyverno, many managed defaults), it is rejected unless you carve out a
-  privileged exception.
-- DinD runs a second kernel-level container runtime inside your Pod; it competes with the node
-  runtime and can misbehave on runtimes without the expected kernel features.
-- It concentrates a lot of power in one Pod that also runs an LLM with shell access — a wide blast
-  radius. If you go this route: dedicated namespace, no shared cluster secrets, `emptyDir`/`volume`
-  for `/var/lib/docker` (tmpfs), and never mount the node socket.
+The Pod runs a `docker:27-dind` container beside the app. Both share the Pod network namespace, so
+the app reaches the daemon at `tcp://127.0.0.1:2375` and the agent drives plain `docker run`,
+`docker build`, and `docker compose` through its bash tool.
+
+The containment argument is that the daemon's filesystem **is** the boundary: `docker run -v /data:/x`
+resolves `/data` inside the `dind` container, which mounts nothing but its own `emptyDir`. The PVCs,
+`$DSH_HOME`, and the node are not in its view. That is a stronger guarantee against volume mounting
+than admission policy, because there is no spec field left to police.
 
 ```yaml
-# DinD sidecar fragment (only if you choose option B)
-- name: dind
-  image: docker:27-dind
-  securityContext:
-    privileged: true          # required by dind
-  env:
-    - name: DOCKER_TLS_CERTDIR
-      value: ""               # plain tcp for the sandbox-friendly path
-  volumeMounts:
-    - name: docker-storage
-      mountPath: /var/lib/docker
+# k8s/deployment.yaml (excerpt)
+      automountServiceAccountToken: false      # no API access at all
+      containers:
+        - name: app
+          env:
+            - { name: DOCKER_HOST,   value: "tcp://127.0.0.1:2375" }
+            - { name: DOCKER_CONFIG, value: "/workspace/.docker" }
+        - name: dind
+          image: docker:27-dind
+          args: ["--host=tcp://127.0.0.1:2375", "--tls=false"]
+          securityContext: { privileged: true, seccompProfile: { type: Unconfined } }
+          env: [{ name: DOCKER_TLS_CERTDIR, value: "" }]
+          volumeMounts: [{ name: docker-storage, mountPath: /var/lib/docker }]
+      volumes:
+        - { name: docker-storage, emptyDir: { sizeLimit: 20Gi } }
 ```
 
-If you pick DinD, expose the daemon over the shared Pod loopback (`tcp://127.0.0.1:2375`) and set
-`DOCKER_HOST` for the app container; this avoids the sandbox socket problem (§2.3). Prefer a
-`tmpfs` or a dedicated `emptyDir` (size-limited) for `/var/lib/docker`.
+Rules that come with it:
 
-### 6.3 The k8s-native tool (sketch)
+- `privileged: true` is mandatory for dind, so the namespace enforces
+  `pod-security.kubernetes.io/enforce: privileged`. Keep this Pod out of shared namespaces.
+- `dind` overrides the Pod-level `RuntimeDefault` seccomp profile with `Unconfined`: the default
+  profile blocks syscalls a nested runtime needs, and the container is already privileged, so
+  nothing is lost.
+- `/var/lib/docker` is an `emptyDir` with a size cap, never a PVC: image layers are disposable, and
+  a spawned container must not be able to leave state on a volume.
+- Do **not** mount `/data` into `dind`. Mounting `workspace` is optional, only if spawned
+  containers must read project files.
+- TCP rather than a socket keeps the CLI working under `workspace-write` (§2.3).
 
-A small DSH **tool plugin** that registers a model-facing `kube_run` tool. It uses
-`ctx.subprocess` (or a K8s JS client) and the in-cluster ServiceAccount to:
+### 6.3 Residual risk, and the one upgrade worth having
 
-- create a Job (or a bare Pod) from a declarative spec (`image`, `command`, `args`, `resources`,
-  `envFrom`, `serviceAccountName`),
-- stream/collect logs, surface the pod status and exit code,
-- delete the Job on completion (TTL/`ttlSecondsAfterFinished`),
-- honor a hard cap on concurrent pods and resource limits (so the agent can't fork-bomb the cluster).
+The honest downside: `privileged` puts a Docker daemon next to an LLM with shell access, so a
+container escape is a node compromise. Two things bound it — the Pod is single-tenant, and it holds
+no cluster credentials, so a compromised agent gains nothing *cluster-side*. If the daemon itself
+must be untrusted, run the same two containers under a hardened runtime class:
 
-This is the cleanest way to give the agent an "ephemeral sandbox container" primitive without any
-Docker runtime. The RBAC is scoped to `create/get/list/watch/delete` on `pods`, `jobs`,
-`pods/log` in **one** namespace. See `plugins/kube-tool/` in §4.
+```yaml
+spec:
+  runtimeClassName: sysbox-runc   # or gvisor / kata
+```
+
+Sysbox is purpose-built for "dockerd inside a Pod without `privileged`"; gVisor and Kata achieve
+comparable isolation. That removes `privileged: true` from the sidecar and turns an escape into a
+crash of an isolated sandbox. It requires installing the runtime on every node, so it is a platform
+ask rather than a manifest change.
+
+Also rejected: rootless Podman in the app image (no daemon, but it needs an unconfined seccomp
+profile, `vfs` storage or `/dev/fuse`, host user-namespace support, and a switch to uid 1000 with
+`fsGroup` on both PVCs), and mounting the node's `/var/run/docker.sock` (rarely available on managed
+clusters, and a far larger privilege escalation).
 
 ---
 
@@ -376,59 +419,49 @@ reschedule (a lone replica is fine for a self-hosted assistant; it is not a mult
 ```yaml
 apiVersion: apps/v1
 kind: Deployment
-metadata:
-  name: dsh
-  namespace: harness
+metadata: { name: dsh, namespace: harness }
 spec:
   replicas: 1
-  strategy:
-    type: Recreate          # single writer; avoid two processes touching the PVC at once
-  selector:
-    matchLabels: { app: dsh }
+  strategy: { type: Recreate }              # single writer: never two processes on one PVC
+  selector: { matchLabels: { app: dsh } }
   template:
-    metadata:
-      labels: { app: dsh }
+    metadata: { labels: { app: dsh } }
     spec:
-      serviceAccountName: dsh          # needed only for the kube tool (option A)
-      securityContext:
-        runAsUser: 0
-        runAsGroup: 0
+      automountServiceAccountToken: false   # no Kubernetes API access (see §6)
+      securityContext: { runAsUser: 0, runAsGroup: 0, seccompProfile: { type: RuntimeDefault } }
       containers:
         - name: app
           image: registry.example.com/dsh-harness:0.2.2
           env:
-            - name: DSH_HOME
-              value: /data/dsh
-            - name: PUBLIC_URL
-              valueFrom: { configMapKeyRef: { name: dsh-config, key: PUBLIC_URL } }
-            - name: TRUSTED_HOST
-              valueFrom: { configMapKeyRef: { name: dsh-config, key: TRUSTED_HOST } }
-            - name: DOCKER_HOST                    # only for DinD option B
-              value: tcp://127.0.0.1:2375
-          ports:
-            - name: http
-              containerPort: 3080
-          readinessProbe:
-            httpGet: { path: /, port: 3080 }       # TODO: confirm a dedicated health route
-            initialDelaySeconds: 10
-            periodSeconds: 10
-          livenessProbe:
-            tcpSocket: { port: 3080 }
-            initialDelaySeconds: 30
-            periodSeconds: 20
+            - { name: DOCKER_HOST,   value: "tcp://127.0.0.1:2375" }
+            - { name: DOCKER_CONFIG, value: "/workspace/.docker" }
+          ports: [{ name: http, containerPort: 3080 }]
+          # TCP probes: there is no confirmed dedicated health route yet (§14).
+          readinessProbe: { tcpSocket: { port: 3080 }, initialDelaySeconds: 10, periodSeconds: 10 }
+          livenessProbe:  { tcpSocket: { port: 3080 }, initialDelaySeconds: 30, periodSeconds: 20 }
           resources:
             requests: { cpu: "250m", memory: "512Mi" }
             limits:   { cpu: "2",     memory: "4Gi" }   # model/token heavy; tune per workload
           volumeMounts:
             - { name: data, mountPath: /data }          # $DSH_HOME
             - { name: workspace, mountPath: /workspace }
-        # - name: dind                              # only for option B (see §6.2)
+        - name: dind
+          image: docker:27-dind
+          args: ["--host=tcp://127.0.0.1:2375", "--tls=false"]
+          securityContext: { privileged: true, seccompProfile: { type: Unconfined } }   # required by dind
+          env: [{ name: DOCKER_TLS_CERTDIR, value: "" }]
+          resources:
+            requests: { cpu: "250m", memory: "512Mi" }
+            limits:   { cpu: "2",     memory: "4Gi" }
+          volumeMounts: [{ name: docker-storage, mountPath: /var/lib/docker }]
       volumes:
-        - name: data
-          persistentVolumeClaim: { claimName: dsh-data }
-        - name: workspace
-          persistentVolumeClaim: { claimName: dsh-workspace }
+        - { name: data, persistentVolumeClaim: { claimName: dsh-data } }
+        - { name: workspace, persistentVolumeClaim: { claimName: dsh-workspace } }
+        - { name: docker-storage, emptyDir: { sizeLimit: 20Gi } }
 ```
+
+The full file is `k8s/deployment.yaml`; `k8s/namespace.yaml` carries the `privileged` Pod Security
+Standard label that the sidecar requires.
 
 ### 7.3 Persistence (PVCs)
 
@@ -474,32 +507,15 @@ Ingress must satisfy the proxy contract from §2.5: preserve `Host`, forward Web
 (if mounted under a prefix) strip it and rewrite cookies. TLS terminates at the Ingress; set
 `PUBLIC_URL` to the external `https://…` root and `TRUSTED_HOST` to the browser-visible authority.
 
-### 7.5 RBAC (only for the kube tool, option A)
+### 7.5 RBAC: none
 
-```yaml
-apiVersion: v1
-kind: ServiceAccount
-metadata: { name: dsh, namespace: harness }
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
-metadata: { name: dsh-ephemeral, namespace: harness }
-rules:
-  - apiGroups: ["batch"]
-    resources: ["jobs"]
-    verbs: ["get","list","watch","create","delete"]
-  - apiGroups: [""]
-    resources: ["pods","pods/log"]
-    verbs: ["get","list","watch","create","delete"]
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata: { name: dsh-ephemeral, namespace: harness }
-subjects: [{ kind: ServiceAccount, name: dsh, namespace: harness }]
-roleRef: { kind: Role, name: dsh-ephemeral, apiGroup: rbac.authorization.k8s.io }
-```
+There is no ServiceAccount, no Role, no RoleBinding, and the Pod sets
+`automountServiceAccountToken: false`. That is the whole point of §6: the agent's only way to run
+code is the sidecar's Docker daemon, which has no cluster identity.
 
-Scope it to **one** dedicated namespace; never `cluster-admin`.
+If a future feature needs the API server, add a narrowly scoped Role in a dedicated namespace — and
+re-read §6.1 first, because `create` on Jobs or Pods re-opens the volume-mount hole no matter how
+small the rest of the grant is.
 
 ---
 
@@ -604,18 +620,21 @@ under `$DSH_HOME` (§2.1), per-user isolation is just "give each Pod a distinct 
 
 An LLM with shell access inside a cluster is a serious privilege surface. Baseline:
 
-1. **Least-privilege ServiceAccount** — only the kube tool's scoped Role, nothing else; no
-   `automountServiceAccountToken` if you don't use the kube tool.
+1. **No ServiceAccount** — `automountServiceAccountToken: false`, no Role/RoleBinding. The agent has
+   no Kubernetes identity, so a compromised session cannot read Secrets or create Pods.
 2. **Dedicated namespace** + `NetworkPolicy` default-deny (egress only to the model API and
    container registries; ingress only from the Ingress).
-3. **No privileged Pod** unless you deliberately choose DinD; if DinD, lock the Pod into its own
-   namespace and give it a tmpfs docker store.
+3. **Exactly one privileged container** — the dind sidecar — with an `emptyDir` docker store and no
+   PVC mounted into it. Nothing else in the Pod is privileged.
 4. **Keep DSH's process sandbox on** (`workspace-write` default). It confines file effects to the
-   workspace; escalate to `danger-full-access` only via the approval flow.
-5. **Resource limits** on the Deployment and on any spawned pods (the kube tool must cap requests).
+   workspace; escalate to `danger-full-access` only via the approval flow. Container spawning does
+   not need an escalation, because the daemon is reached over TCP (§2.3).
+5. **Resource limits** on the Deployment *and* on the dind sidecar, so a runaway build cannot starve
+   the harness.
 6. **Secrets** out of the image/config; use a secret manager; never bake API keys.
-7. **Pod Security Standard** `baseline` for the app Pod (runs as root, seccomp/AppArmor default,
-   no host mounts). A `restricted` policy would reject it.
+7. **Pod Security Standard** `privileged` at the namespace level, required by dind. The app container
+   still declares `allowPrivilegeEscalation: false` and `RuntimeDefault` seccomp; a
+   `ValidatingAdmissionPolicy` can enforce that only `dind` is allowed to be privileged.
 8. **Auth for the Web UI** — DSH's launch-token + session-cookie model is single-user-ish; front it
    with an authenticating proxy (e.g., oauth2-proxy) for anything multi-user or internet-facing.
 
@@ -624,8 +643,8 @@ An LLM with shell access inside a cluster is a serious privilege surface. Baseli
 ## 12. Observability
 
 - **Logs**: DSH writes to stdout/stderr — ship via your normal log stack (Fluent Bit/Promtail).
-- **Probes**: TCP liveness on 3080; HTTP readiness on `/` (confirm a dedicated health route before
-  relying on it — TODO in §7.2).
+- **Probes**: TCP readiness/liveness on 3080 (matches `k8s/deployment.yaml`). There is no confirmed
+  dedicated health route, so the manifests do not probe `/` (§14).
 - **Metrics**: Prometheus `ServiceMonitor` if/when the app exposes metrics; otherwise rely on
   Pod CPU/mem + PVC usage alarms.
 - **Sessions**: monitor PVC free space (session logs grow monotonically); add a compaction/retention
@@ -640,25 +659,29 @@ An LLM with shell access inside a cluster is a serious privilege surface. Baseli
 2. **PVC + single-replica Deployment + Service + Ingress** — get `dsh web` reachable and verify a
    conversation survives `kubectl delete pod` (reschedule onto the same PVC).
 3. **Config persistence** — change a provider/setting in the UI, restart the Pod, verify it sticks.
-4. **Container spawning** — implement **option A** (kube tool) first; add DinD sidecar only if the
-   real Docker API is required. Verify an agent can spawn a Job and read its logs.
+4. **Container spawning** — the dind sidecar + Docker CLI (§6), with `automountServiceAccountToken:
+   false` and no RBAC. Verify the agent can `docker run`, build an image, and that a container it
+   spawns cannot see `/data` or `/workspace`.
 5. **Subagents** — exercise `subagent`/`workflow` fan-out and confirm child sessions persist/restart.
-6. **Security hardening** — NetworkPolicy, baseline PSS, least-privilege RBAC, secret manager,
-   authenticating proxy.
+6. **Security hardening** — NetworkPolicy, secret manager, authenticating proxy, and (if available) a
+   `sysbox`/`gvisor` runtime class so dind no longer needs `privileged` (§6.3).
 7. **Backups** — volume snapshot schedule + a restore test.
 
 ---
 
 ## 14. Open decisions to confirm
 
-1. **Container backend**: k8s-native (recommended) vs `docker:dind` vs rootless Podman. — *needs a
-   product call; affects whether the Pod is privileged.*
-2. **Multi-user model** — pick from §10: instance-per-user (A, recommended for isolation),
+1. **Multi-user model** — pick from §10: instance-per-user (A, recommended for isolation),
    shared instance + auth proxy (B), the access-control seam (C), or embed via `acp`/`sdk` (D).
-3. **Where plugins are installed**: baked into the image (reproducible) vs runtime-installed into the
+2. **Where plugins are installed**: baked into the image (reproducible) vs runtime-installed into the
    PVC (flexible).
-4. **Health endpoint**: confirm the exact readiness route rather than `/`.
-5. **Retention**: how long to keep session logs / whether to enable compaction.
+3. **Health endpoint**: confirm the exact readiness route rather than TCP-on-3080.
+4. **Retention**: how long to keep session logs / whether to enable compaction.
+5. **Hardened runtime class** for the dind sidecar (`sysbox`/`gvisor`/`kata`) — needs a platform
+   install on every node; until then the sidecar stays `privileged` (§6.3).
+
+Settled: container spawning is Docker-in-Docker inside the Pod, with no Kubernetes API credentials
+(§6).
 
 ---
 

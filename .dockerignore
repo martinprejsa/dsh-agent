@@ -1,7 +1,8 @@
 .git
+.github
 .gitignore
 *.md
 k8s
+samples
 compose.yaml
-run.sh
 .Dockerfile.kate-swp

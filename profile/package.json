@@ -1,15 +1,11 @@
 {
   "name": "dsh-profile-web",
   "private": true,
-  "dependencies": {
-    "@local/dsh-kube-tool": "file:/opt/kube-tool"
-  },
   "dsh": {
     "profile": {
       "bundles": [
         "@deepseek-ai/dsh-base",
-        "@deepseek-ai/dsh-web-app",
-        "@local/dsh-kube-tool"
+        "@deepseek-ai/dsh-web-app"
       ]
     }
   }

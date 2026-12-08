@@ -6,10 +6,29 @@ services:
     environment:
       PUBLIC_URL: "http://localhost:3080"
       TRUSTED_HOST: "localhost"
+      # Compose gives each service its own network namespace, so the daemon is
+      # reached by service name here (in Kubernetes both containers share the
+      # Pod network and use 127.0.0.1).
+      DOCKER_HOST: "tcp://dind:2375"
+      DOCKER_CONFIG: "/workspace/.docker"
+    depends_on:
+      - dind
     volumes:
       - dsh-data:/data
       - dsh-workspace:/workspace
 
+  # Privileged daemon. It sees only its own filesystem plus docker-storage, so
+  # containers it spawns cannot reach /data, /workspace, or the host.
+  dind:
+    image: docker:27-dind
+    privileged: true
+    command: ["--host=tcp://127.0.0.1:2375", "--tls=false"]
+    environment:
+      DOCKER_TLS_CERTDIR: ""
+    volumes:
+      - docker-storage:/var/lib/docker
+
 volumes:
   dsh-data:
   dsh-workspace:
+  docker-storage:

@@ -16,7 +16,11 @@ spec:
       labels:
         app: dsh
     spec:
-      serviceAccountName: dsh
+      # The Pod is the security boundary, not the cluster. The agent gets no
+      # Kubernetes credentials at all: containers are spawned by the dind
+      # sidecar, which only knows its own filesystem, so it cannot mount a PVC,
+      # a hostPath, or a Secret.
+      automountServiceAccountToken: false
       securityContext:
         runAsUser: 0
         runAsGroup: 0
@@ -43,10 +47,13 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: status.podIP
-            - name: POD_NAMESPACE
-              valueFrom:
-                fieldRef:
-                  fieldPath: metadata.namespace
+            # Both containers share the Pod network namespace, so the daemon is
+            # on loopback. TCP also keeps the Docker socket off the filesystem
+            # path that DSH's sandbox governs.
+            - name: DOCKER_HOST
+              value: tcp://127.0.0.1:2375
+            - name: DOCKER_CONFIG
+              value: /workspace/.docker
           envFrom:
             - secretRef:
                 name: dsh-secrets
@@ -78,6 +85,35 @@ spec:
               mountPath: /data
             - name: workspace
               mountPath: /workspace
+
+        # Container runtime for the agent. Privileged, so the whole namespace
+        # must permit it (see namespace.yaml). It deliberately mounts nothing
+        # from the Pod: no /data, no /workspace. Add a workspace mount here only
+        # if spawned containers must see project files.
+        - name: dind
+          image: docker:27-dind
+          imagePullPolicy: IfNotPresent
+          args: ["--host=tcp://127.0.0.1:2375", "--tls=false"]
+          securityContext:
+            privileged: true
+            # The pod-level RuntimeDefault profile would otherwise apply to the
+            # daemon and break nested runtimes. dind already has full kernel
+            # access, so this changes nothing about the isolation story (§6.3).
+            seccompProfile:
+              type: Unconfined
+          env:
+            - name: DOCKER_TLS_CERTDIR
+              value: ""
+          resources:
+            requests:
+              cpu: 250m
+              memory: 512Mi
+            limits:
+              cpu: "2"
+              memory: 4Gi
+          volumeMounts:
+            - name: docker-storage
+              mountPath: /var/lib/docker
       volumes:
         - name: data
           persistentVolumeClaim:
@@ -85,3 +121,8 @@ spec:
         - name: workspace
           persistentVolumeClaim:
             claimName: dsh-workspace
+        # Image layers are ephemeral and size-capped: never on a PVC, so a
+        # spawned container cannot reach persisted state.
+        - name: docker-storage
+          emptyDir:
+            sizeLimit: 20Gi

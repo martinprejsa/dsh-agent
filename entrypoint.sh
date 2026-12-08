@@ -8,7 +8,7 @@ set -e
 
 DSH_HOME="${DSH_HOME:-/data/dsh}"
 
-# 1. Fresh volume: seed the profile that ships the kube_run tool.
+# 1. Fresh volume: seed the profile that ships with the image.
 if [ ! -d "$DSH_HOME/profiles/web" ]; then
 	mkdir -p "$DSH_HOME/profiles"
 	cp -R /opt/dsh-profile/web "$DSH_HOME/profiles/web"
@@ -64,7 +64,24 @@ SEED
 		"dsh-entrypoint: could not seed the default /workspace Workspace; starting without it" >&2
 fi
 
-# 3. DSH rejects the wildcard bind address, so bind one concrete address:
+# 3. Give the Docker CLI a writable config directory. $HOME is outside the
+#    workspace root, which DSH's sandbox denies under workspace-write.
+mkdir -p /workspace/.docker 2>/dev/null || true
+
+# 4. The dind sidecar may still be coming up. Wait briefly for it, then start
+#    regardless: conversations and subagents work without container spawning.
+if [ -n "${DOCKER_HOST:-}" ] && command -v docker >/dev/null 2>&1; then
+	i=0
+	until docker version >/dev/null 2>&1 || [ "$i" -ge 30 ]; do
+		i=$((i + 1))
+		sleep 1
+	done
+	if [ "$i" -ge 30 ]; then
+		echo "dsh-entrypoint: no Docker daemon at $DOCKER_HOST; container spawning unavailable" >&2
+	fi
+fi
+
+# 5. DSH rejects the wildcard bind address, so bind one concrete address:
 #    the Pod IP when the downward API supplies it, otherwise the first
 #    non-loopback IPv4 (Docker's bridge address).
 HOST="${POD_IP:-}"
