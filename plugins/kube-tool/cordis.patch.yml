@@ -1,0 +1,3 @@
+- insert:
+    - id: kube-tool
+      name: '@local/dsh-kube-tool'

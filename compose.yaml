@@ -1,0 +1,15 @@
+services:
+  harness:
+    build: .
+    ports:
+      - "3080:3080"
+    environment:
+      PUBLIC_URL: "http://localhost:3080"
+      TRUSTED_HOST: "localhost"
+    volumes:
+      - dsh-data:/data
+      - dsh-workspace:/workspace
+
+volumes:
+  dsh-data:
+  dsh-workspace:

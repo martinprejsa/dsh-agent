@@ -1,0 +1,26 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: dsh
+  namespace: harness
+  annotations:
+    # Long-lived WebSocket and streaming responses.
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: dsh.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: dsh
+                port:
+                  name: http
+  tls:
+    - hosts:
+        - dsh.example.com
+      secretName: dsh-tls

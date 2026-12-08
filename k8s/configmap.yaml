@@ -1,0 +1,9 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dsh-config
+  namespace: harness
+data:
+  # Replace with the URL and host browsers actually use.
+  PUBLIC_URL: "https://dsh.example.com"
+  TRUSTED_HOST: "dsh.example.com"

@@ -1,0 +1,7 @@
+.git
+.gitignore
+*.md
+k8s
+compose.yaml
+run.sh
+.Dockerfile.kate-swp

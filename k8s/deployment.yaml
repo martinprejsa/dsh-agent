@@ -1,0 +1,89 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dsh
+  namespace: harness
+spec:
+  # Single-writer session persistence: never run two replicas on one volume.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: dsh
+  template:
+    metadata:
+      labels:
+        app: dsh
+    spec:
+      serviceAccountName: dsh
+      securityContext:
+        runAsNonRoot: true
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: app
+          image: dsh-harness:latest
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: DSH_HOME
+              value: /data/dsh
+            - name: PUBLIC_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: dsh-config
+                  key: PUBLIC_URL
+            - name: TRUSTED_HOST
+              valueFrom:
+                configMapKeyRef:
+                  name: dsh-config
+                  key: TRUSTED_HOST
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+          envFrom:
+            - secretRef:
+                name: dsh-secrets
+                optional: true
+          ports:
+            - name: http
+              containerPort: 3080
+          readinessProbe:
+            tcpSocket:
+              port: 3080
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: 3080
+            initialDelaySeconds: 30
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: 250m
+              memory: 512Mi
+            limits:
+              cpu: "2"
+              memory: 4Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: workspace
+              mountPath: /workspace
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: dsh-data
+        - name: workspace
+          persistentVolumeClaim:
+            claimName: dsh-workspace

@@ -1,0 +1,4 @@
+# User/deployment patch layer for this profile, applied after every bundle layer.
+# Empty by default. Config changes made in the Web UI persist here (or in
+# $DSH_HOME/cordis.patch.yml) on the data volume.
+[]

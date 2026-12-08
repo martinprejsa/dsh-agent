@@ -1,0 +1,82 @@
+#!/bin/sh
+# Bootstrap a fresh DSH home, then start the web server bound to the Pod IP.
+#
+# Seeding is non-destructive: the pristine profile and the default workspace
+# are written only when absent, so restarts with a populated volume never
+# overwrite conversations or configuration.
+set -e
+
+DSH_HOME="${DSH_HOME:-/data/dsh}"
+
+# 1. Fresh volume: seed the profile that ships the kube_run tool.
+if [ ! -d "$DSH_HOME/profiles/web" ]; then
+	mkdir -p "$DSH_HOME/profiles"
+	cp -R /opt/dsh-profile/web "$DSH_HOME/profiles/web"
+fi
+
+# 2. Fresh volume: register /workspace as the default Workspace.
+registry="$DSH_HOME/storages/workspace.json"
+if [ ! -f "$registry" ]; then
+	(
+		# A bare specifier resolves against the working directory, so ask the
+		# installed dsh where its packages live.
+		cd "$(npm root -g)/@deepseek-ai/dsh"
+		DSH_WORKSPACE_HOME="$DSH_HOME" node --input-type=module <<'SEED'
+		import { mkdirSync, renameSync, writeFileSync } from "node:fs";
+		import { join } from "node:path";
+		import { workspaceDomainSpec } from "@deepseek-ai/dsh-workspace";
+
+		// One durable identity, so the Web app reopens the same Workspace on restart.
+		const id = "0f5a5c4e-6b1f-4a2e-9f3d-2c7b8a1d4e60";
+		const path = "/workspace";
+		const now = new Date().toISOString();
+
+		const document = {
+			unit: { name: workspaceDomainSpec.name, version: workspaceDomainSpec.version },
+			global: {
+				initialized: true,
+				defaultWorkspaceId: id,
+				workspaceIds: [id],
+				archivedSessionIds: [],
+				pinnedSessionIds: [],
+			},
+			tables: {
+				workspaces: {
+					[id]: {
+						path,
+						title: "workspace",
+						sessionIds: [],
+						createdAt: now,
+						updatedAt: now,
+					},
+				},
+			},
+		};
+
+		const storages = join(process.env.DSH_WORKSPACE_HOME, "storages");
+		mkdirSync(storages, { recursive: true });
+		const target = join(storages, "workspace.json");
+		const partial = `${target}.partial`;
+		writeFileSync(partial, `${JSON.stringify(document, null, 2)}\n`, { mode: 0o600 });
+		renameSync(partial, target);
+SEED
+	) || printf '%s\n' \
+		"dsh-entrypoint: could not seed the default /workspace Workspace; starting without it" >&2
+fi
+
+# 3. DSH rejects the wildcard bind address, so bind one concrete address:
+#    the Pod IP when the downward API supplies it, otherwise the first
+#    non-loopback IPv4 (Docker's bridge address).
+HOST="${POD_IP:-}"
+if [ -z "$HOST" ]; then
+	HOST="$(node -e 'const os=require("os");for(const l of Object.values(os.networkInterfaces()))for(const a of l||[])if(a.family==="IPv4"&&!a.internal){console.log(a.address);process.exit(0)}')"
+fi
+HOST="${HOST:-127.0.0.1}"
+set -- dsh web --host "$HOST" --port "${DSH_PORT:-3080}"
+if [ -n "${PUBLIC_URL:-}" ]; then
+	set -- "$@" --public-url "$PUBLIC_URL"
+fi
+if [ -n "${TRUSTED_HOST:-}" ]; then
+	set -- "$@" --trusted-host "$TRUSTED_HOST"
+fi
+exec "$@"
